@@ -15,6 +15,7 @@ from backend.conversation.models import TurnEngineLog
 from backend.conversation.models import TurnRecord
 from backend.conversation.services.agent import generate_agent_utterance_with_retrieval
 from backend.conversation.services.agent import resolve_agent_retrieval_sources
+from backend.conversation.services.agent import web_fallback_is_certain
 from backend.conversation.services.cefr_levels import normalize_user_cefr_level
 from backend.conversation.services.session_news_chunks import materialize_session_news_knowledge
 from backend.conversation.services.session_news_chunks import materialize_session_web_knowledge
@@ -479,7 +480,7 @@ class ConversationConsumer(AsyncJsonWebsocketConsumer):
                 return
 
             if decision.next_speaker_type == "agent":
-                persona, agent_display_name = await self._get_agent_persona_and_name(
+                _persona, agent_display_name = await self._get_agent_persona_and_name(
                     session.id,
                     decision.next_speaker_id,
                 )
@@ -495,15 +496,7 @@ class ConversationConsumer(AsyncJsonWebsocketConsumer):
                         decision.next_speaker_id,
                     )
                     # 2) Show searching_online only when web retrieval will actually run.
-                    plan_for_retrieval = {
-                        **plan,
-                        "_agent_persona_name": persona,
-                    }
-                    retrieval_sources = await self._resolve_agent_retrieval_sources(
-                        session.id,
-                        plan_for_retrieval,
-                    )
-                    if "web" in retrieval_sources:
+                    if await self._agent_turn_uses_web(session.id, plan):
                         await self.send_json({
                             "type": "agent_status",
                             "status": "searching_online",
@@ -569,15 +562,18 @@ class ConversationConsumer(AsyncJsonWebsocketConsumer):
                 continue
 
     @database_sync_to_async
-    def _resolve_agent_retrieval_sources(
+    def _agent_turn_uses_web(
         self,
         session_id: int,
         facilitator_plan: dict,
-    ) -> set[str]:
+    ) -> bool:
         session = ConversationSession.objects.filter(id=session_id).first()
         if session is None:
-            return set()
-        return resolve_agent_retrieval_sources(facilitator_plan, session=session)
+            return False
+        sources = resolve_agent_retrieval_sources(facilitator_plan, session=session)
+        if "web" in sources:
+            return True
+        return web_fallback_is_certain(session, facilitator_plan)
 
     @database_sync_to_async
     def _discussion_context_for_topic(self, topic: str) -> dict:

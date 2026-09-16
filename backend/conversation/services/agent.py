@@ -267,23 +267,7 @@ def _build_agent_retrieval_query(
     )
 
 
-def _agent_persona_name(
-    facilitator_plan: dict,
-    *,
-    agent: AgentProfile | None = None,
-) -> str:
-    if agent is not None:
-        return str((agent.personality or {}).get("persona_name") or "")
-    return str(facilitator_plan.get("_agent_persona_name") or "")
-
-
-def _should_retrieve_session_news(
-    facilitator_plan: dict,
-    session: ConversationSession,
-) -> bool:
-    has_chunks = SessionNewsChunk.objects.filter(session=session).exists()
-    if not has_chunks:
-        return False
+def _is_topic_knowledge_plan(facilitator_plan: dict) -> bool:
     sa_type = str(facilitator_plan.get("type") or "").upper()
     sa_subtype = str(facilitator_plan.get("subtype") or "").lower()
     return sa_type == "ASSERTIVES" and sa_subtype == "inform"
@@ -299,32 +283,48 @@ def _last_completed_turn_was_user(session: ConversationSession) -> bool:
     return last is not None and last.speaker_type == TurnRecord.SPEAKER_TYPE_USER
 
 
+def _allow_web_fallback(session: ConversationSession, facilitator_plan: dict) -> bool:
+    if not _is_topic_knowledge_plan(facilitator_plan):
+        return False
+    return not _last_completed_turn_was_user(session)
+
+
+def web_fallback_is_certain(
+    session: ConversationSession,
+    facilitator_plan: dict,
+) -> bool:
+    """
+    True when the knowledge base cannot answer this turn, so web search will run.
+
+    Used to show the searching_online status before retrieval starts. A session with
+    chunks may still miss the query and fall back later, which this cannot predict.
+    """
+    if not _allow_web_fallback(session, facilitator_plan):
+        return False
+    return not SessionNewsChunk.objects.filter(session=session).exists()
+
+
 def resolve_agent_retrieval_sources(
     facilitator_plan: dict,
     *,
     session: ConversationSession | None = None,
-    agent: AgentProfile | None = None,
 ) -> set[str]:
     """
     Effective retrieval sources for an agent turn (feat/rag-rules behavior).
 
     Speech Act exemplars are retrieved only for low-frequency acts (COMMISSIVES,
     DECLARATIONS); frequent acts are generated without exemplar scaffolding.
-    Fact Checker ASSERTIVES turns also get web search regardless of facilitator
-    retrieval_need, except when the latest completed turn was from the user (skip web
-    for faster reply). Session news is retrieved only on ASSERTIVES/inform turns when
-    session news chunks exist.
+    ASSERTIVES/inform turns always query the session knowledge base, whichever agent
+    speaks; web search is not requested up front, it runs only as a fallback when that
+    knowledge base returns nothing (see _allow_web_fallback). Web is dropped when the
+    latest completed turn was from the user, keeping the reply fast.
     """
     sources = set(map_retrieval_sources(facilitator_plan.get("retrieval_requirement")))
     if _should_retrieve_exemplars(facilitator_plan):
         sources.add("exemplar")
     else:
         sources.discard("exemplar")
-    sa_type = str(facilitator_plan.get("type") or "").upper()
-    persona_name = _agent_persona_name(facilitator_plan, agent=agent)
-    if persona_name == "Fact Checker" and sa_type == "ASSERTIVES":
-        sources.add("web")
-    if session is not None and _should_retrieve_session_news(facilitator_plan, session):
+    if _is_topic_knowledge_plan(facilitator_plan):
         sources.add("news")
     if is_personal_experience_plan(facilitator_plan):
         sources |= map_retrieval_sources("memory")
@@ -343,7 +343,6 @@ def _build_agent_retrieval_context(
     sources = resolve_agent_retrieval_sources(
         facilitator_plan,
         session=session,
-        agent=agent,
     )
 
     agent_slug = agent.agent_id if agent is not None else None
@@ -356,6 +355,7 @@ def _build_agent_retrieval_context(
         speech_act_type=str(facilitator_plan.get("type") or ""),
         speech_act_subtype=str(facilitator_plan.get("subtype") or ""),
         agent_slug=agent_slug,
+        web_fallback_when_news_empty=_allow_web_fallback(session, facilitator_plan),
     )
 
 
@@ -397,13 +397,9 @@ def generate_agent_utterance_with_retrieval(
         turns = get_short_term_turns(session, limit=3)
         context = turns_to_messages(turns)
         history = json.dumps(context, ensure_ascii=False, indent=2)
-    retrieval_plan = {
-        **facilitator_plan,
-        "_agent_persona_name": str((agent.personality or {}).get("persona_name") or ""),
-    }
     retrieval_context = _build_agent_retrieval_context(
         session,
-        retrieval_plan,
+        facilitator_plan,
         agent=agent,
     )
 

@@ -121,7 +121,7 @@ sequenceDiagram
 1. `decide_next_speaker` returns an agent id (or terminate).
 2. Consumer sets status `thinking` (and `searching_online` if web retrieval is planned).
 3. `build_facilitator_plan` → JSON plan (speech act, ≤14-word content requirement, retrieval need).
-4. `resolve_agent_retrieval_sources` includes **exemplars** only for low-frequency acts (COMMISSIVES, DECLARATIONS); may add **web** (Fact Checker + ASSERTIVES), **news**, **memory**.
+4. `resolve_agent_retrieval_sources` includes **exemplars** only for low-frequency acts (COMMISSIVES, DECLARATIONS) and **news** on every ASSERTIVES/inform turn; may add **memory**. **Web** runs only as a fallback when news returns nothing.
 5. `retrieve` hybrid-ranks candidates; context is injected into the persona prompt.
 6. Chat LLM generates spoken text; post-processing clamps questions / naming for directives.
 7. TTS + lipsync; `process_agent_turn` stores utterance, audio URL, lipsync JSON.
@@ -275,7 +275,7 @@ where \(r_k(d), r_v(d)\) are 1-based ranks (or \(\infty\) if missing), defaults:
 | **Speech-act exemplars** | `Exemplar` + [`speech_act_exemplars.py`](../backend/conversation/services/speech_act_exemplars.py) | Style/grounding for COMMISSIVES and DECLARATIONS turns, by SA type/subtype |
 | **Session news/web chunks** | `SessionNewsChunk` | Topic knowledge for the current discussion |
 | **User memory** | LangMem search + legacy `UserMemory` | Personal experience / long-term facts |
-| **Live web** | [`web_search.py`](../backend/conversation/services/web_search.py) (OpenAI Responses `web_search` / Tavily) | Fact Checker assertives |
+| **Live web** | [`web_search.py`](../backend/conversation/services/web_search.py) (OpenAI Responses `web_search` / Tavily) | Fallback when the session knowledge base returns nothing on ASSERTIVES/inform |
 
 **Embedding model:** `EMBEDDING_MODEL=text-embedding-3-small`, **1536** dimensions, provider `openai` (or `fake` in tests).
 

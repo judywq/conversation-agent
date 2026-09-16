@@ -3,8 +3,10 @@ import pytest
 from backend.conversation.models import AgentProfile
 from backend.conversation.models import ConversationSession
 from backend.conversation.models import Exemplar
+from backend.conversation.models import SessionNewsChunk
 from backend.conversation.models import TurnRecord
 from backend.conversation.services import agent as agent_service
+from backend.conversation.services.agent import _allow_web_fallback
 from backend.conversation.services.agent import _avoid_question_ending_when_not_request
 from backend.conversation.services.agent import _build_agent_retrieval_context
 from backend.conversation.services.agent import _enforce_directive_target_name
@@ -15,6 +17,7 @@ from backend.conversation.services.agent import _normalize_directive_question_pu
 from backend.conversation.services.agent import generate_agent_utterance
 from backend.conversation.services.agent import generate_agent_utterance_with_retrieval
 from backend.conversation.services.agent import resolve_agent_retrieval_sources
+from backend.conversation.services.agent import web_fallback_is_certain
 from backend.conversation.services.facilitator import ALLOWED_TAXONOMY
 from backend.conversation.services.retrieval import RetrievedContext
 from backend.conversation.services.turn_processor import append_turn
@@ -139,7 +142,7 @@ def test_build_agent_retrieval_context_routes_web_search_to_web_only(user, monke
         top_k,
         speech_act_type,
         speech_act_subtype,
-        agent_slug=None,
+        **_kwargs,
     ):
         captured["query"] = query
         captured["session"] = session
@@ -191,7 +194,7 @@ def test_build_agent_retrieval_context_routes_memory_to_unified_sources(user, mo
         top_k,
         speech_act_type,
         speech_act_subtype,
-        agent_slug=None,
+        **_kwargs,
     ):
         captured["sources"] = sources
         captured["speech_act_type"] = speech_act_type
@@ -239,7 +242,7 @@ def test_exemplar_retrieved_for_rare_act_even_when_facilitator_says_none(
         top_k,
         speech_act_type,
         speech_act_subtype,
-        agent_slug=None,
+        **_kwargs,
     ):
         captured["sources"] = sources
         return RetrievedContext(
@@ -283,7 +286,7 @@ def test_build_agent_retrieval_context_skips_exemplar_for_frequent_act(
         top_k,
         speech_act_type,
         speech_act_subtype,
-        agent_slug=None,
+        **_kwargs,
     ):
         captured["sources"] = sources
         return RetrievedContext(
@@ -303,7 +306,7 @@ def test_build_agent_retrieval_context_skips_exemplar_for_frequent_act(
         {
             "retrieval_requirement": "none",
             "type": "ASSERTIVES",
-            "subtype": "inform",
+            "subtype": "opinion",
             "content_requirement": "Keep it conversational.",
         },
     )
@@ -313,9 +316,7 @@ def test_build_agent_retrieval_context_skips_exemplar_for_frequent_act(
 
 @pytest.mark.django_db
 def test_resolve_agent_retrieval_skips_web_after_user_turn(user):
-    session, agent = _make_session_with_agent(user)
-    agent.personality = {"persona_name": "Fact Checker"}
-    agent.save(update_fields=["personality"])
+    session, _agent = _make_session_with_agent(user)
     append_turn(
         session,
         speaker="user",
@@ -323,26 +324,22 @@ def test_resolve_agent_retrieval_skips_web_after_user_turn(user):
         utterance="Is that statistic still accurate?",
         source="text",
     )
+    plan = {
+        "retrieval_requirement": "web_search",
+        "type": "ASSERTIVES",
+        "subtype": "inform",
+    }
 
-    sources = resolve_agent_retrieval_sources(
-        {
-            "retrieval_requirement": "none",
-            "type": "ASSERTIVES",
-            "subtype": "inform",
-        },
-        session=session,
-        agent=agent,
-    )
+    sources = resolve_agent_retrieval_sources(plan, session=session)
 
     assert "web" not in sources
+    assert "news" in sources
     assert "exemplar" not in sources
+    assert _allow_web_fallback(session, plan) is False
 
 
 @pytest.mark.django_db
-def test_build_agent_retrieval_context_fact_checker_web_when_facilitator_says_none(
-    user,
-    monkeypatch,
-):
+def test_fact_checker_inform_turn_queries_knowledge_base_not_web(user, monkeypatch):
     session, agent = _make_session_with_agent(user)
     agent.personality = {"persona_name": "Fact Checker"}
     agent.save(update_fields=["personality"])
@@ -357,13 +354,14 @@ def test_build_agent_retrieval_context_fact_checker_web_when_facilitator_says_no
         top_k,
         speech_act_type,
         speech_act_subtype,
-        agent_slug=None,
+        **kwargs,
     ):
         captured["sources"] = sources
+        captured["web_fallback"] = kwargs.get("web_fallback_when_news_empty")
         return RetrievedContext(
             query=query,
             requested_sources=sorted(sources),
-            source_statuses={"web": "success"},
+            source_statuses={"news": "success"},
             items=[],
             rendered_context="Retrieved information:",
         )
@@ -381,7 +379,8 @@ def test_build_agent_retrieval_context_fact_checker_web_when_facilitator_says_no
         agent=agent,
     )
 
-    assert captured["sources"] == {"web"}
+    assert captured["sources"] == {"news"}
+    assert captured["web_fallback"] is True
 
 
 @pytest.mark.parametrize(
@@ -406,7 +405,7 @@ def test_build_agent_retrieval_context_routes_exemplar_labels(
         top_k,
         speech_act_type,
         speech_act_subtype,
-        agent_slug=None,
+        **_kwargs,
     ):
         captured["query"] = query
         captured["sources"] = sources
@@ -776,6 +775,49 @@ def test_resolve_agent_retrieval_sources_includes_news_only_for_assertives_infor
 
 
 @pytest.mark.django_db
+def test_inform_turn_requests_knowledge_base_without_session_chunks(user):
+    session = ConversationSession.objects.create(user=user, topic="Topic")
+
+    sources = resolve_agent_retrieval_sources(
+        {"type": "ASSERTIVES", "subtype": "inform"},
+        session=session,
+    )
+
+    assert sources == {"news"}
+
+
+@pytest.mark.django_db
+def test_allow_web_fallback_only_for_inform_turns(user):
+    session = ConversationSession.objects.create(user=user, topic="Topic")
+
+    inform = {"type": "ASSERTIVES", "subtype": "inform"}
+    opinion = {"type": "ASSERTIVES", "subtype": "opinion"}
+    directive = {"type": "DIRECTIVES", "subtype": "request_info"}
+
+    assert _allow_web_fallback(session, inform) is True
+    assert _allow_web_fallback(session, opinion) is False
+    assert _allow_web_fallback(session, directive) is False
+
+
+@pytest.mark.django_db
+def test_web_fallback_is_certain_only_without_session_chunks(user):
+    session = ConversationSession.objects.create(user=user, topic="Topic")
+    plan = {"type": "ASSERTIVES", "subtype": "inform"}
+
+    assert web_fallback_is_certain(session, plan) is True
+
+    SessionNewsChunk.objects.create(
+        session=session,
+        news_article=None,
+        chunk_index=0,
+        content="Some topic background for the discussion.",
+        source_title="Web search",
+    )
+
+    assert web_fallback_is_certain(session, plan) is False
+
+
+@pytest.mark.django_db
 def test_build_agent_retrieval_context_includes_news_for_assertives_inform(user, monkeypatch):
     session, _agent = _make_session_with_agent(user)
     session.discussion_article_ids = [201]
@@ -791,7 +833,7 @@ def test_build_agent_retrieval_context_includes_news_for_assertives_inform(user,
         top_k,
         speech_act_type,
         speech_act_subtype,
-        agent_slug=None,
+        **_kwargs,
     ):
         captured["sources"] = sources
         return RetrievedContext(
