@@ -1108,6 +1108,7 @@ def retrieve(  # noqa: C901, PLR0913
     speech_act_type: str = "",
     speech_act_subtype: str = "",
     agent_slug: str | None = None,
+    web_fallback_when_news_empty: bool = False,
 ) -> RetrievedContext:
     requested_sources = sorted(sources)
     source_statuses: dict[str, str] = {}
@@ -1162,6 +1163,20 @@ def retrieve(  # noqa: C901, PLR0913
             found, status = [], SOURCE_SKIPPED
         source_statuses[source] = status
         items.extend(found)
+
+    should_fall_back_to_web = (
+        web_fallback_when_news_empty
+        and "news" in requested_sources
+        and "web" not in requested_sources
+        and not any(item.source == "news" for item in items)
+    )
+    if should_fall_back_to_web:
+        found, status, message = _retrieve_web(query)
+        source_statuses["web"] = status
+        if message:
+            source_messages["web"] = message
+        items.extend(found)
+        requested_sources = sorted([*requested_sources, "web"])
 
     ranked_items = sorted(items, key=lambda item: item.score, reverse=True)[:top_k]
     rendered_context = _render_context(

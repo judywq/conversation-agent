@@ -6,6 +6,7 @@ from django.test import override_settings
 from backend.conversation.admin import TurnRetrievalAdmin
 from backend.conversation.models import ConversationSession
 from backend.conversation.models import Exemplar
+from backend.conversation.models import SessionNewsChunk
 from backend.conversation.models import TurnRecord
 from backend.conversation.models import TurnRetrieval
 from backend.conversation.models import UserMemory
@@ -28,6 +29,9 @@ TOP_K = 5
 DISABLED_CANDIDATES = 0
 FIRST_ITEM_INDEX = 0
 SINGLE_RETRIEVED_ITEM_COUNT = 1
+WEB_FALLBACK_SNIPPET = (
+    "1.\n   Title: Housing costs\n   Organization: City Desk\n   Excerpt: Rents climbed 8%."
+)
 FIRST_RETRIEVAL_RANK = 1
 HYBRID_WEIGHT = 1.0
 MEMORY_VECTOR_SIMILARITY = 0.75
@@ -1636,3 +1640,137 @@ def test_persist_turn_retrieval_safely_suppresses_trace_errors(user, monkeypatch
     monkeypatch.setattr("backend.conversation.services.retrieval.persist_turn_retrieval", fail_persist)
 
     assert persist_turn_retrieval_safely(processed.turn, context) is None
+
+
+def _stub_web_search(monkeypatch, rendered: str = WEB_FALLBACK_SNIPPET) -> list[str]:
+    calls: list[str] = []
+
+    def fake_fetch(query):
+        calls.append(query)
+        return rendered
+
+    monkeypatch.setattr(
+        "backend.conversation.services.retrieval.fetch_web_search_context",
+        fake_fetch,
+    )
+    return calls
+
+
+def _make_news_chunk(session, content: str) -> SessionNewsChunk:
+    chunk = SessionNewsChunk.objects.create(
+        session=session,
+        news_article=None,
+        chunk_index=0,
+        content=content,
+        source_title="Web search",
+    )
+    result = generate_embedding(chunk.content)
+    chunk.embedding = result.vector
+    chunk.embedding_model = result.model
+    chunk.embedding_dimensions = result.dimensions
+    chunk.embedding_text_hash = result.text_hash
+    chunk.save()
+    return chunk
+
+
+@pytest.mark.django_db
+def test_web_fallback_skipped_when_news_answers_query(user, monkeypatch) -> None:
+    session = ConversationSession.objects.create(user=user, topic="campus housing")
+    _make_news_chunk(session, "Campus housing costs rose sharply this year.")
+    calls = _stub_web_search(monkeypatch)
+
+    context = retrieve(
+        "campus housing costs",
+        session=session,
+        user=user,
+        sources={"news"},
+        top_k=TOP_K,
+        web_fallback_when_news_empty=True,
+    )
+
+    assert calls == []
+    assert context.source_statuses == {"news": "success"}
+    assert context.requested_sources == ["news"]
+    assert all(item.source == "news" for item in context.items)
+
+
+@pytest.mark.django_db
+def test_web_fallback_runs_when_session_has_no_news_chunks(user, monkeypatch) -> None:
+    session = ConversationSession.objects.create(user=user, topic="campus housing")
+    calls = _stub_web_search(monkeypatch)
+
+    context = retrieve(
+        "campus housing costs",
+        session=session,
+        user=user,
+        sources={"news"},
+        top_k=TOP_K,
+        web_fallback_when_news_empty=True,
+    )
+
+    assert calls == ["campus housing costs"]
+    assert context.source_statuses["news"] == "no-results"
+    assert context.source_statuses["web"] == "success"
+    assert context.requested_sources == ["news", "web"]
+    assert [item.source for item in context.items] == ["web"]
+
+
+@pytest.mark.django_db
+@override_settings(HYBRID_VECTOR_CANDIDATES=DISABLED_CANDIDATES)
+def test_web_fallback_runs_when_news_chunks_miss_the_query(user, monkeypatch) -> None:
+    session = ConversationSession.objects.create(user=user, topic="campus housing")
+    _make_news_chunk(session, "An unrelated note about orchestra rehearsals.")
+    calls = _stub_web_search(monkeypatch)
+
+    context = retrieve(
+        "campus housing costs",
+        session=session,
+        user=user,
+        sources={"news"},
+        top_k=TOP_K,
+        web_fallback_when_news_empty=True,
+    )
+
+    assert calls == ["campus housing costs"]
+    assert context.source_statuses["web"] == "success"
+    assert [item.source for item in context.items] == ["web"]
+
+
+@pytest.mark.django_db
+def test_no_web_fallback_when_flag_is_disabled(user, monkeypatch) -> None:
+    session = ConversationSession.objects.create(user=user, topic="campus housing")
+    calls = _stub_web_search(monkeypatch)
+
+    context = retrieve(
+        "campus housing costs",
+        session=session,
+        user=user,
+        sources={"news"},
+        top_k=TOP_K,
+    )
+
+    assert calls == []
+    assert context.source_statuses == {"news": "no-results"}
+    assert context.items == []
+
+
+@pytest.mark.django_db
+def test_web_fallback_failure_is_reported_without_items(user, monkeypatch) -> None:
+    session = ConversationSession.objects.create(user=user, topic="campus housing")
+    _stub_web_search(
+        monkeypatch,
+        "(Web search failed; proceed without verified external facts.)",
+    )
+
+    context = retrieve(
+        "campus housing costs",
+        session=session,
+        user=user,
+        sources={"news"},
+        top_k=TOP_K,
+        web_fallback_when_news_empty=True,
+    )
+
+    assert context.source_statuses["web"] == "failed"
+    assert context.items == []
+    assert "Web search failed" in context.rendered_context

@@ -489,10 +489,10 @@ persona-, plan-, and state-dependent rules:
 
 - `web_search` $\mapsto$ `{web}`; `memory` $\mapsto$ `{memory, session, knowledge}`; `exemplar` $\mapsto$ `{exemplar}`; `none` $\mapsto$ $\emptyset$.
 - `exemplar` is added **only for low-frequency acts** (`COMMISSIVES`, `DECLARATIONS`, each about 1% of the annotated corpus), where attested wording is most valuable; frequent acts such as `ASSERTIVES`/`inform` are generated without exemplar scaffolding, and an explicit `exemplar` requirement cannot override the gate.
-- A **Fact Checker** producing an `ASSERTIVE` gets `web` regardless of the plan — the persona's epistemic commitment is enforced architecturally rather than by prompt instruction.
-- `news` is added on `ASSERTIVES`/`inform` turns when the session has materialized topic chunks.
+- `news` is added on every `ASSERTIVES`/`inform` turn, whichever agent speaks, and regardless of whether the session has materialized topic chunks: the session knowledge base is always consulted first for informing moves.
+- `web` is never requested up front. It runs as a **fallback** only when the knowledge base returns no items for an `ASSERTIVES`/`inform` turn, whether because the session has no chunks or because the chunks miss the query. Persona plays no part in this; there is no Fact Checker special case.
 - Anecdote plans add the memory group.
-- If the immediately preceding turn was the learner's, `web` is **removed**, trading grounding for latency: the learner has just spoken and is waiting.
+- If the immediately preceding turn was the learner's, `web` is **removed** and the fallback is suppressed, trading grounding for latency: the learner has just spoken and is waiting.
 
 The query is composed from the topic, the plan's content requirement, and the last speaker's line.
 
