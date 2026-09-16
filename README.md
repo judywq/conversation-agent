@@ -7,6 +7,10 @@ Reusable infrastructure (auth, LLM configuration/calls, and a Vue UI) for buildi
 
 License: MIT
 
+## Architecture
+
+For a full description of the multi-agent conversation modules (turn manager, facilitator, agents, classifier, RAG, speech stack) and the turn-balancing equations, see [Conversation System Architecture](docs/conversation_architecture.md).
+
 ## Settings
 
 Moved to [settings](https://cookiecutter-django.readthedocs.io/en/latest/1-getting-started/settings.html).

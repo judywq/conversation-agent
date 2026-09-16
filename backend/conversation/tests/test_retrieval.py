@@ -947,7 +947,7 @@ def test_exemplar_source_returns_active_matching_snippet_with_provenance(user) -
         "Next: That would help me understand your stance."
         in context.rendered_context
     )
-    assert f"Snippet ID: {matching.id}" in context.rendered_context
+    assert f"Exemplar ID: {matching.id}" in context.rendered_context
 
 
 @pytest.mark.django_db

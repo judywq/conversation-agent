@@ -1,0 +1,117 @@
+Conversation System Architecture
+================================
+
+This note describes the architecture of a classroom multi-agent conversation system in which one human learner discusses a topic with several persona-based agents. The design separates concerns that are often collapsed in a single chatbot: who speaks next, what kind of contribution they should make, how that contribution is grounded in knowledge, and how speech is produced and later remembered. The live session is a persistent WebSocket loop. A Vue frontend renders the transcript, talking-head avatars, microphone input, and a running map of speaker opinions. The backend conversation services decide the next speaker, plan and generate agent utterances, classify user turns, retrieve supporting material, synthesize speech, and update long-term memory in the background.
+
+
+1. Overview
+-----------
+
+A discussion is a facilitated multi-party exchange rather than a one-to-one chat. On every turn the system proceeds through a small pipeline. First, a turn manager chooses who should speak. If the chosen speaker is an agent, a facilitator—an LLM planner that never speaks aloud—decides what kind of speech act to produce, whom to address, what content is needed, and whether retrieval is required. An agent generator then writes the utterance, optionally grounded by retrieval-augmented generation. Text-to-speech and lip-sync produce audio for the avatars. If the speaker is the human user, speech-to-text (when they use the microphone) and a speech-act classifier label the turn. After the turn is stored, background jobs refresh an argument summary, extract user memory, and update speaker profiles.
+
+The modules are connected as follows. The frontend talks to a WebSocket consumer that runs an advance loop. That loop asks the turn manager for the next speaker. A user decision yields a prompt on the client; an agent decision yields a facilitator plan, then retrieval and utterance generation, then speech synthesis, then persistence. User text, whether typed or transcribed, is classified before it is stored. Persistence triggers the side-effect jobs that keep opinions and memory up to date.
+
+
+2. Modules and how they connect
+-------------------------------
+
+The WebSocket consumer is the session orchestrator. It starts and resumes discussions, handles raise-hand and volunteer requests, receives user turns, and runs the advance loop until the next speaker is the user or the session ends.
+
+The turn manager answers a single question: who speaks next. It applies a priority list of conversational policies and, when none of those apply, a deficit-balancing rule over persona weights. A companion phase module tracks whether the session is still in the ordinary middle of the discussion, winding down near the planned length, past the soft maximum, or at a hard extension cap.
+
+The facilitator is not a participant. Given the session history, the current agent, and phase flags (beginning, winding down, ending), it emits a plan: a Searle speech-act type and subtype, a target (the user, a named agent, or everyone), a short content requirement, a retrieval need, and an optional personal-experience flag. Code-level nudges can rewrite that plan so that, for example, an unanswered user question is actually answered, or an anecdote is requested when the user has invited sharing.
+
+The agent generator turns the plan into spoken language. It consults speech-act exemplars only when the planned act is a rare one, namely a commissive or a declaration; depending on persona and plan it may also pull session news chunks, long-term memory, or live web search. Retrieved passages are injected into a persona prompt together with recent history, the running argument summary, and (when relevant) a personal profile. A chat model writes the utterance; post-processing limits extra questions, enforces naming conventions on directives, and strips audio tags from the copy sent to text-to-speech.
+
+Retrieval is a hybrid RAG stack. Keyword overlap and vector recall (pgvector cosine search over embeddings) each contribute a candidate list. Reciprocal rank fusion merges those lists. The stores include speech-act exemplars for style and act-type grounding, session news or web chunks for topical knowledge, user and relationship memory for personal experience, and live web search for fact-checking assertives.
+
+The speech-act classifier labels user turns with the same Searle taxonomy the facilitator uses, so later turn-manager rules (directives to a named person, group questions, unanswered questions) can fire on structured metadata rather than raw text alone. The turn processor persists speakers, utterances, speech-act labels, audio URLs, lip-sync timings, and retrieval traces.
+
+Speech technologies sit beside this loop rather than inside the planner. Whisper transcribes microphone audio on a REST endpoint. Text-to-speech (OpenAI, Fish Audio, or ElevenLabs) synthesizes agent speech; lip-sync timings come from character alignment when available, otherwise from proportional word durations. The frontend TalkingHead library animates avatars from those timings.
+
+Embeddings for RAG use OpenAI text-embedding-3-small (1536 dimensions). Argument summaries, speaker profiles, and LangMem extraction run asynchronously after turns are saved, so they do not block the spoken loop.
+
+
+3. An agent turn, then a user turn
+----------------------------------
+
+An agent turn begins when the advance loop calls the turn manager and receives an agent identifier. The consumer reports that the agent is thinking, and searching online if web retrieval is planned. The facilitator produces a compact JSON plan. Retrieval then returns a small set of passages (typically the top five). The agent model generates text; speech is synthesized with lip-sync; the turn is stored; argument summary and memory jobs are scheduled; and the loop asks who should speak next.
+
+A user turn begins when the learner presses Speak (audio is transcribed with Whisper) or submits text. The consumer classifies the utterance, appends the turn, clears raise-hand and forced-user flags, and restarts the advance loop. After the session has reached its planned maximum number of turns, new user turns are blocked: raise-hand no longer routes to the user, and the agents are expected to answer any open question and then close.
+
+
+4. Turn manager: policy and balancing
+-------------------------------------
+
+The turn manager is a first-match policy stack followed by a mathematical balancer. Termination is checked first (explicit end flag, hard extension cap, or a closing agent turn already delivered with no unanswered user question). If the session continues, forced user turns, the opening agent of the first round, unanswered user questions, post-maximum closing, raise-hand, named or directive targets, group questions, and volunteering are considered in that order. Only if none of those apply does deficit balancing choose between the user and the agents.
+
+The planned length of a discussion is a soft target, not a hard stop. In production the target is twenty-five turns, with a small extension budget (four extra turns by default). Near the last planned turn the facilitator is told the conversation is winding down, but user questions are still answered. Once the turn count meets or exceeds the maximum, users may no longer take new turns. Agents may still answer an open question, then produce a closing turn. The session ends when that closing turn is delivered, or when the hard cap is reached even without a tidy close.
+
+The balancer keeps the floor time of each persona roughly proportional to a target share. Suppose there are n agents and one user, hence n+1 participants. Each agent i has a raw persona weight w_i^raw: 0.3 for Discussion Driver and Idea Explorer, and 0.2 for Fact Checker, Supportive Builder, Tense Skeptic, and any unspecified persona.
+
+A user floor u guarantees the learner a minimum share of the conversation:
+
+    u = clamp( ceil(10 / (n+1)) / 10 ,  0.1,  0.9 )
+
+The remaining mass is distributed across agents in proportion to their raw weights, so that all participant weights sum to one:
+
+    w_user = u
+
+    w_i    = (1 - u) * w_i^raw / sum_j w_j^raw
+
+Let c_p be the number of completed (non-makeshift) turns by participant p, and let T be the total of those counts. The deficit of p is the gap between target share and observed share:
+
+    d_p = w_p                 if T = 0
+    d_p = w_p - c_p / T       if T > 0
+
+The next speaker under balanced mode is the participant with the largest deficit:
+
+    p* = arg max_p  d_p
+
+A small tie-break prefers the user in the participant picker. Speakers who have under-spoken relative to their target rise; speakers who have over-spoken fall behind. The first-round opener is chosen among agents only, as arg max_i w_i; the user never opens.
+
+
+5. Facilitator and speech-act taxonomy
+--------------------------------------
+
+The facilitator uses Searle’s five illocutionary classes—assertives, directives, commissives, expressives, and declarations—with a constrained set of subtypes. Session-level counters bias the mix toward frequencies observed in a speech-act corpus (assertives dominate, on the order of three quarters of turns; directives are the next most common). The plan’s content requirement is a short phrase, not a script. Retrieval need is typically none, memory, web search, or exemplars. When the last user turn is an unanswered question, a post-plan nudge steers the next agent to answer it even during wind-down or the post-maximum phase. When the user has invited sharing, a personal-experience nudge can request an anecdote rather than a purely factual assertion.
+
+
+6. Agent generation
+-------------------
+
+Personas are assigned at session start (for example Discussion Driver, Fact Checker, Idea Explorer) with display names and voice presets. Generation consults speech-act exemplars for low-frequency acts only—commissives and declarations, each about one percent of the annotated corpus—so that wording can follow attested examples where the model has least to go on; frequent acts such as informing or giving an opinion are produced without exemplar scaffolding. A Fact Checker producing an assertive may additionally search the web. Assertive inform moves can draw on session news chunks when those were materialized at discussion setup. Personal-experience plans union memory, session, and knowledge sources. The same default chat model used by the facilitator writes the utterance, at temperature 0.7. There is presently no separate model per role.
+
+
+7. Retrieval-augmented generation
+---------------------------------
+
+Retrieval is hybrid. For a query q, a keyword channel returns the top K_k documents by token-overlap score, and a vector channel returns the top K_v documents by cosine distance on 1536-dimensional embeddings. Reciprocal rank fusion scores a document d as
+
+    score(d) = α_k / (k_rrf + r_k(d))  +  α_v / (k_rrf + r_v(d))
+
+where r_k(d) and r_v(d) are one-based ranks in each channel (treated as infinity if the document is absent from that channel). Default settings use twenty candidates per channel, k_rrf = 60, and equal channel weights α_k = α_v = 1. Vector recall can be disabled; keyword hits still count as successful retrieval.
+
+Four stores feed this mechanism. Speech-act exemplars, imported from a curated collection of annotated corpus sentences, ground style and act type on commissive and declaration turns. Session news chunks (and web-context chunks when no articles are available) ground the current topic. LangMem search, with a legacy user-memory table as fallback, grounds personal experience. Live web search, typically via an OpenAI Responses web-search tool, supports fact-checking. Embeddings are produced with text-embedding-3-small.
+
+
+8. Models and speech tools
+--------------------------
+
+Facilitator planning, agent utterance generation, user speech-act classification, argument-summary extraction, and LangMem or user-memory extraction all share the default chat model stored in the database (seeded as gpt-5.3-chat-latest). Embeddings use text-embedding-3-small. Web search uses a separate search-capable model (default gpt-5) when enabled. Speech-to-text uses OpenAI Whisper (whisper-1). Text-to-speech is provider-selectable: OpenAI gpt-4o-mini-tts, Fish Audio s2-pro, or ElevenLabs. Lip-sync payloads are stored on each agent turn so that TalkingHead can animate the corresponding avatar.
+
+
+9. Memory and argument summary after each turn
+----------------------------------------------
+
+Each stored turn can refresh a nested argument summary: speakers, claims, reasons, and brief explanations. The frontend shows this as a speaker-opinions panel; agents also receive a bullet rendering of it so they do not repeat points already on the table. User turns may yield long-term memories after rule-based filtering (no secrets, no one-off topics, no duplicates). LangMem maintains user, agent, and relationship profiles in a Postgres store. When the session terminates, a closing summary is ensured if one is not already ready.
+
+The practical effect of the soft-maximum policy is that a late question is not dropped for the sake of a tidy sign-off. The agents answer, then close, and only then does the session end—unless the hard extension cap is hit first.
+
+
+10. What is stored
+------------------
+
+A conversation session records the topic, the planned maximum turns, the current turn count, pause and terminate flags, the argument summary, and speech-act mix counters. Each agent profile records persona, display name, and voice metadata. Each turn record stores the speaker, utterance, speech-act labels and target, audio, lip-sync, and retrieval traces. Exemplars, session news chunks, and user memories are the RAG corpora. A retrieval trace on an agent turn records which sources and scores were used.
+
+Taken together, the architecture is a loop that repeatedly answers four questions: who speaks, what kind of move they should make, what they should know in order to make it, and how that move should sound—while a quieter set of jobs remembers what was claimed.

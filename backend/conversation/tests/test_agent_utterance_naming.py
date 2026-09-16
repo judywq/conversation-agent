@@ -15,6 +15,7 @@ from backend.conversation.services.agent import _normalize_directive_question_pu
 from backend.conversation.services.agent import generate_agent_utterance
 from backend.conversation.services.agent import generate_agent_utterance_with_retrieval
 from backend.conversation.services.agent import resolve_agent_retrieval_sources
+from backend.conversation.services.facilitator import ALLOWED_TAXONOMY
 from backend.conversation.services.retrieval import RetrievedContext
 from backend.conversation.services.turn_processor import append_turn
 
@@ -138,6 +139,7 @@ def test_build_agent_retrieval_context_routes_web_search_to_web_only(user, monke
         top_k,
         speech_act_type,
         speech_act_subtype,
+        agent_slug=None,
     ):
         captured["query"] = query
         captured["session"] = session
@@ -164,7 +166,7 @@ def test_build_agent_retrieval_context_routes_web_search_to_web_only(user, monke
         },
     )
 
-    assert captured["sources"] == {"exemplar"}
+    assert captured["sources"] == set()
     assert captured["session"] == session
     assert captured["user"] == user
     assert captured["top_k"] == 5
@@ -189,6 +191,7 @@ def test_build_agent_retrieval_context_routes_memory_to_unified_sources(user, mo
         top_k,
         speech_act_type,
         speech_act_subtype,
+        agent_slug=None,
     ):
         captured["sources"] = sources
         captured["speech_act_type"] = speech_act_type
@@ -220,7 +223,7 @@ def test_build_agent_retrieval_context_routes_memory_to_unified_sources(user, mo
 
 
 @pytest.mark.django_db
-def test_build_agent_retrieval_context_always_retrieves_exemplar_when_facilitator_says_none(
+def test_exemplar_retrieved_for_rare_act_even_when_facilitator_says_none(
     user,
     monkeypatch,
 ):
@@ -236,6 +239,7 @@ def test_build_agent_retrieval_context_always_retrieves_exemplar_when_facilitato
         top_k,
         speech_act_type,
         speech_act_subtype,
+        agent_slug=None,
     ):
         captured["sources"] = sources
         return RetrievedContext(
@@ -252,12 +256,59 @@ def test_build_agent_retrieval_context_always_retrieves_exemplar_when_facilitato
         session,
         {
             "retrieval_requirement": "none",
+            "type": "COMMISSIVES",
+            "subtype": "promise",
             "content_requirement": "Keep it conversational.",
         },
     )
 
     assert captured["sources"] == {"exemplar"}
     assert "exemplar" in context.source_statuses
+
+
+@pytest.mark.django_db
+def test_build_agent_retrieval_context_skips_exemplar_for_frequent_act(
+    user,
+    monkeypatch,
+):
+    session, _agent = _make_session_with_agent(user)
+    captured = {}
+
+    def fake_retrieve(  # noqa: PLR0913
+        query,
+        *,
+        session,
+        user,
+        sources,
+        top_k,
+        speech_act_type,
+        speech_act_subtype,
+        agent_slug=None,
+    ):
+        captured["sources"] = sources
+        return RetrievedContext(
+            query=query,
+            requested_sources=sorted(sources),
+            source_statuses={"none": "skipped"},
+            items=[],
+            rendered_context=(
+                "No retrieval requested. Continue using conversation context only."
+            ),
+        )
+
+    monkeypatch.setattr(agent_service, "retrieve", fake_retrieve)
+
+    _build_agent_retrieval_context(
+        session,
+        {
+            "retrieval_requirement": "none",
+            "type": "ASSERTIVES",
+            "subtype": "inform",
+            "content_requirement": "Keep it conversational.",
+        },
+    )
+
+    assert captured["sources"] == set()
 
 
 @pytest.mark.django_db
@@ -284,7 +335,7 @@ def test_resolve_agent_retrieval_skips_web_after_user_turn(user):
     )
 
     assert "web" not in sources
-    assert "exemplar" in sources
+    assert "exemplar" not in sources
 
 
 @pytest.mark.django_db
@@ -306,12 +357,13 @@ def test_build_agent_retrieval_context_fact_checker_web_when_facilitator_says_no
         top_k,
         speech_act_type,
         speech_act_subtype,
+        agent_slug=None,
     ):
         captured["sources"] = sources
         return RetrievedContext(
             query=query,
             requested_sources=sorted(sources),
-            source_statuses={"exemplar": "success", "web": "success"},
+            source_statuses={"web": "success"},
             items=[],
             rendered_context="Retrieved information:",
         )
@@ -329,7 +381,7 @@ def test_build_agent_retrieval_context_fact_checker_web_when_facilitator_says_no
         agent=agent,
     )
 
-    assert captured["sources"] == {"exemplar", "web"}
+    assert captured["sources"] == {"web"}
 
 
 @pytest.mark.parametrize(
@@ -354,6 +406,7 @@ def test_build_agent_retrieval_context_routes_exemplar_labels(
         top_k,
         speech_act_type,
         speech_act_subtype,
+        agent_slug=None,
     ):
         captured["query"] = query
         captured["sources"] = sources
@@ -374,18 +427,48 @@ def test_build_agent_retrieval_context_routes_exemplar_labels(
         session,
         {
             "retrieval_requirement": retrieval_requirement,
-            "type": "DIRECTIVES",
-            "subtype": "request_info",
+            "type": "DECLARATIONS",
+            "subtype": "close_session",
             "content_requirement": "Use a speech act example.",
         },
     )
 
     assert captured["sources"] == {"exemplar"}
     assert captured["top_k"] == 5
-    assert captured["speech_act_type"] == "DIRECTIVES"
-    assert captured["speech_act_subtype"] == "request_info"
+    assert captured["speech_act_type"] == "DECLARATIONS"
+    assert captured["speech_act_subtype"] == "close_session"
     assert "Topic: Climate policy" in captured["query"]
     assert context.rendered_context == "Retrieved information:\n1. Source: exemplar"
+
+
+def test_explicit_exemplar_requirement_cannot_bypass_low_frequency_gate():
+    sources = resolve_agent_retrieval_sources(
+        {
+            "retrieval_requirement": "exemplar",
+            "type": "DIRECTIVES",
+            "subtype": "request_info",
+        },
+    )
+
+    assert sources == set()
+
+
+def test_resolve_agent_retrieval_sources_exemplars_only_for_low_frequency_acts():
+    for sa_type, subtypes in ALLOWED_TAXONOMY.items():
+        for entry in subtypes:
+            sources = resolve_agent_retrieval_sources(
+                {
+                    "retrieval_requirement": "none",
+                    "type": sa_type,
+                    "subtype": entry["subtype"],
+                },
+            )
+            expected = sa_type in {"COMMISSIVES", "DECLARATIONS"}
+            assert ("exemplar" in sources) is expected, (sa_type, entry["subtype"])
+
+    assert "exemplar" not in resolve_agent_retrieval_sources(
+        {"retrieval_requirement": "none"},
+    )
 
 
 @pytest.mark.django_db
@@ -417,7 +500,7 @@ def test_generate_agent_utterance_injects_unified_retrieved_context(user, monkey
     monkeypatch.setattr(
         agent_service,
         "_build_agent_retrieval_context",
-        lambda session, facilitator_plan: RetrievedContext(
+        lambda session, facilitator_plan, agent=None: RetrievedContext(
             query="query",
             requested_sources=["web", "knowledge"],
             source_statuses={"web": "success", "knowledge": "success"},
@@ -467,25 +550,25 @@ def test_generate_agent_utterance_injects_speech_act_exemplar_guidance(user, mon
         source="text",
     )
     snippet = Exemplar.objects.create(
-        title="ULECD040 DIRECTIVES/request_info #2",
-        content="have you any data on how people use the services",
+        title="ULECD040 DECLARATIONS/close_session #2",
+        content="okay we are beyond time thank you everyone",
         source_uri="elfa-sa://ULECD040.txt#import-key-1",
         source_label="ULECD040.txt",
         is_active=True,
         metadata={
             "kind": "speech_act_exemplar",
-            "SA_type": "DIRECTIVES",
-            "subtype": "request_info",
+            "SA_type": "DECLARATIONS",
+            "subtype": "close_session",
             "file_name": "ULECD040.txt",
-            "previous_sentence": "have you made any user studies",
-            "next_sentence": "what do you mean the catalogues",
+            "previous_sentence": "so that is all from me",
+            "next_sentence": "see you next week",
             "import_key": "import-key-1",
         },
     )
     captured = {}
 
     class FakeResult:
-        content = "Could you say what data you mean, Alex?"
+        content = "Thanks for the chat, everyone."
 
     class FakeLLM:
         def invoke(self, messages):
@@ -499,22 +582,22 @@ def test_generate_agent_utterance_injects_speech_act_exemplar_guidance(user, mon
         agent=agent,
         facilitator_plan={
             "retrieval_requirement": "speech act exemplar",
-            "type": "DIRECTIVES",
-            "subtype": "request_info",
+            "type": "DECLARATIONS",
+            "subtype": "close_session",
             "target": "user",
-            "content_requirement": "Ask for clarification about the evidence.",
+            "content_requirement": "Wrap up the discussion warmly.",
         },
     )
 
     prompt = captured["system_prompt"]
     assert generated.retrieval_context.source_statuses["exemplar"] == "success"
     assert generated.retrieval_context.items[0].metadata["exemplar_id"] == snippet.id
-    assert "have you any data on how people use the services" in prompt
-    assert "Speech Act: DIRECTIVES/request_info" in prompt
+    assert "okay we are beyond time thank you everyone" in prompt
+    assert "Speech Act: DECLARATIONS/close_session" in prompt
     assert "Source file: ULECD040.txt" in prompt
-    assert "Previous: have you made any user studies" in prompt
-    assert "Next: what do you mean the catalogues" in prompt
-    assert f"Snippet ID: {snippet.id}" in prompt
+    assert "Previous: so that is all from me" in prompt
+    assert "Next: see you next week" in prompt
+    assert f"Exemplar ID: {snippet.id}" in prompt
     assert "Speech Act examples are style and intent guidance only." in prompt
     assert "Speech Act examples in retrieved context are style and intent guidance only." in prompt
     assert "Do not cite Speech Act examples as evidence" in prompt
@@ -536,7 +619,7 @@ def test_generate_agent_utterance_with_retrieval_returns_context_for_persistence
     monkeypatch.setattr(
         agent_service,
         "_build_agent_retrieval_context",
-        lambda session, facilitator_plan: retrieval_context,
+        lambda session, facilitator_plan, agent=None: retrieval_context,
     )
 
     class FakeResult:
@@ -568,7 +651,7 @@ def _patch_minimal_pipeline(monkeypatch, llm_content: str) -> None:
     monkeypatch.setattr(
         agent_service,
         "_build_agent_retrieval_context",
-        lambda session, facilitator_plan: RetrievedContext(
+        lambda session, facilitator_plan, agent=None: RetrievedContext(
             query="query",
             requested_sources=[],
             source_statuses={},
@@ -708,6 +791,7 @@ def test_build_agent_retrieval_context_includes_news_for_assertives_inform(user,
         top_k,
         speech_act_type,
         speech_act_subtype,
+        agent_slug=None,
     ):
         captured["sources"] = sources
         return RetrievedContext(
