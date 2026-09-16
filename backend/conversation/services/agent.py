@@ -31,6 +31,8 @@ from backend.conversation.services.speaker_profiles import build_agent_personal_
 from backend.conversation.services.user_proficiency import resolve_user_proficiency
 
 _AGENT_RETRIEVAL_TOP_K = 5
+# Each type is ~1% of the annotated corpus, so agents need attested wording for it.
+LOW_FREQUENCY_SPEECH_ACT_TYPES = frozenset({"COMMISSIVES", "DECLARATIONS"})
 _MAX_QUESTIONS_PER_UTTERANCE = 2
 _MAX_SENTENCES_PER_UTTERANCE = 3
 _MAX_SENTENCES_CLOSING = 5
@@ -287,6 +289,11 @@ def _should_retrieve_session_news(
     return sa_type == "ASSERTIVES" and sa_subtype == "inform"
 
 
+def _should_retrieve_exemplars(facilitator_plan: dict) -> bool:
+    sa_type = str(facilitator_plan.get("type") or "").upper()
+    return sa_type in LOW_FREQUENCY_SPEECH_ACT_TYPES
+
+
 def _last_completed_turn_was_user(session: ConversationSession) -> bool:
     last = session.turns.order_by("-turn_index", "-subturn_index").only("speaker_type").first()
     return last is not None and last.speaker_type == TurnRecord.SPEAKER_TYPE_USER
@@ -301,13 +308,18 @@ def resolve_agent_retrieval_sources(
     """
     Effective retrieval sources for an agent turn (feat/rag-rules behavior).
 
-    Always include Speech Act exemplars from the knowledge corpus. Fact Checker
-    ASSERTIVES turns also get web search regardless of facilitator retrieval_need,
-    except when the latest completed turn was from the user (skip web for faster reply).
-    Session news is retrieved only on ASSERTIVES/inform turns when session news chunks exist.
+    Speech Act exemplars are retrieved only for low-frequency acts (COMMISSIVES,
+    DECLARATIONS); frequent acts are generated without exemplar scaffolding.
+    Fact Checker ASSERTIVES turns also get web search regardless of facilitator
+    retrieval_need, except when the latest completed turn was from the user (skip web
+    for faster reply). Session news is retrieved only on ASSERTIVES/inform turns when
+    session news chunks exist.
     """
     sources = set(map_retrieval_sources(facilitator_plan.get("retrieval_requirement")))
-    sources.add("exemplar")
+    if _should_retrieve_exemplars(facilitator_plan):
+        sources.add("exemplar")
+    else:
+        sources.discard("exemplar")
     sa_type = str(facilitator_plan.get("type") or "").upper()
     persona_name = _agent_persona_name(facilitator_plan, agent=agent)
     if persona_name == "Fact Checker" and sa_type == "ASSERTIVES":

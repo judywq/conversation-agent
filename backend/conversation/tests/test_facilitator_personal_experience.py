@@ -68,7 +68,7 @@ def test_resolve_agent_retrieval_sources_includes_memory_for_personal_experience
         },
     )
     assert "memory" in sources
-    assert "exemplar" in sources
+    assert "exemplar" not in sources
 
 
 def test_agent_profile_from_rows_includes_self_event_and_preference():
