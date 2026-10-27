@@ -45,6 +45,12 @@ const router = useRouter()
 
 const ws = new ConversationWsClient()
 const connected = ref(false)
+const wsSessionBound = ref(false)
+const wsReconnecting = ref(false)
+let pendingSilentResumeSessionId: number | null = null
+let sessionResumePromise: Promise<void> | null = null
+let wsWaitCancel: (() => void) | null = null
+const SESSION_RESUME_TIMEOUT_MS = 10000
 const sessionId = ref<number | null>(null)
 const sessionMaxTurns = ref(0)
 const sessionTurnCount = ref(0)
@@ -194,6 +200,22 @@ const isEnded = ref(false)
 const endedArgumentSummary = ref<ArgumentSummaryResult | null>(null)
 const endedSummaryLoading = ref(false)
 
+let endedSummaryPollTimer: ReturnType<typeof setTimeout> | null = null
+let endedSummaryPollAttempts = 0
+const MAX_ENDED_SUMMARY_POLL_ATTEMPTS = 30
+const ENDED_SUMMARY_POLL_INTERVAL_MS = 2000
+
+function clearEndedSummaryPollTimer() {
+  if (endedSummaryPollTimer !== null) {
+    clearTimeout(endedSummaryPollTimer)
+    endedSummaryPollTimer = null
+  }
+}
+
+function isEndedSummaryTerminal(status: ArgumentSummaryResult['status'] | undefined): boolean {
+  return status === 'ready' || status === 'failed' || status === 'empty'
+}
+
 function onArgumentSummaryUpdated(summary: ArgumentSummaryResult) {
   endedArgumentSummary.value = summary
 }
@@ -210,6 +232,33 @@ async function fetchEndedArgumentSummary(): Promise<ArgumentSummaryResult | null
   } finally {
     endedSummaryLoading.value = false
   }
+}
+
+function scheduleEndedSummaryPoll() {
+  if (endedSummaryPollAttempts >= MAX_ENDED_SUMMARY_POLL_ATTEMPTS) return
+  endedSummaryPollAttempts += 1
+  clearEndedSummaryPollTimer()
+  endedSummaryPollTimer = setTimeout(() => {
+    void pollEndedArgumentSummary()
+  }, ENDED_SUMMARY_POLL_INTERVAL_MS)
+}
+
+async function pollEndedArgumentSummary(): Promise<ArgumentSummaryResult | null> {
+  if (!sessionId.value) return null
+  const result = await fetchEndedArgumentSummary()
+  if (!result || isEndedSummaryTerminal(result.status)) {
+    clearEndedSummaryPollTimer()
+    return result
+  }
+  scheduleEndedSummaryPoll()
+  return result
+}
+
+function startEndedArgumentSummaryPolling() {
+  if (!sessionId.value) return
+  clearEndedSummaryPollTimer()
+  endedSummaryPollAttempts = 0
+  void pollEndedArgumentSummary()
 }
 
 async function resolveEndedArgumentSummary(): Promise<ArgumentSummaryResult | null> {
@@ -259,7 +308,10 @@ const argumentDownloadBlockedReason = computed(() => {
 
 watch(isEnded, (ended) => {
   if (ended && sessionId.value) {
-    void fetchEndedArgumentSummary()
+    startEndedArgumentSummaryPolling()
+  } else {
+    clearEndedSummaryPollTimer()
+    endedSummaryPollAttempts = 0
   }
 })
 
@@ -268,6 +320,7 @@ const mediaRecorder = ref<MediaRecorder | null>(null)
 const recordedChunks = ref<Blob[]>([])
 const recordedBlob = ref<Blob | null>(null)
 const recordedUrl = ref<string | null>(null)
+const pendingMicSend = ref<{ text: string; audioUrl: string | null } | null>(null)
 const autoSendRecordingAfterStop = ref(false)
 const currentAudio = ref<HTMLAudioElement | null>(null)
 
@@ -421,6 +474,7 @@ function clearRecordingPreview() {
   recordedUrl.value = null
   recordedBlob.value = null
   recordedChunks.value = []
+  pendingMicSend.value = null
 }
 
 function maybeFirePendingTermination() {
@@ -737,31 +791,47 @@ function handleEvent(e: ConversationWsEvent) {
     endedSummaryLoading.value = false
     stopAllAudioPlayback()
     resetAvatars()
+    wsSessionBound.value = true
   }
   if (e.type === 'session_resumed') {
+    const silent = pendingSilentResumeSessionId === e.session_id
+    if (silent) {
+      pendingSilentResumeSessionId = null
+    }
+
     sessionId.value = e.session_id
     sessionMaxTurns.value = e.max_turns ?? 0
     sessionTurnCount.value = e.turn_count ?? 0
     topic.value = e.topic || topic.value
     isEnded.value = false
     isPaused.value = e.paused ?? false
-    needFirstTurnChoice.value = false
     needUserTurn.value = e.need_user_turn ?? false
     agentStatus.value = 'idle'
-    liveSpeakingTurnKey.value = null
-    completedAgentPlaybackKeys.value = []
-    participants.value = []
-    endedArgumentSummary.value = null
-    endedSummaryLoading.value = false
-    turnPlaybackQueue.value = []
-    isProcessingTurnPlayback.value = false
-    stopAllAudioPlayback()
-    resetAvatars()
-    loadResumedTurns(e.turns ?? [])
-    toast({
-      title: 'Discussion resumed',
-      description: 'Pick up where you left off.',
-    })
+    wsSessionBound.value = true
+
+    if (e.rebind) {
+      if (!e.need_user_turn) {
+        needFirstTurnChoice.value = false
+      }
+    } else {
+      needFirstTurnChoice.value = false
+      liveSpeakingTurnKey.value = null
+      completedAgentPlaybackKeys.value = []
+      participants.value = []
+      endedArgumentSummary.value = null
+      endedSummaryLoading.value = false
+      turnPlaybackQueue.value = []
+      isProcessingTurnPlayback.value = false
+      stopAllAudioPlayback()
+      resetAvatars()
+      loadResumedTurns(e.turns ?? [])
+      if (!silent) {
+        toast({
+          title: 'Discussion resumed',
+          description: 'Pick up where you left off.',
+        })
+      }
+    }
   }
   if (e.type === 'participants') {
     participants.value = e.participants ?? []
@@ -787,6 +857,7 @@ function handleEvent(e: ConversationWsEvent) {
       needFirstTurnChoice.value = false
       agentStatus.value = 'idle'
       liveSpeakingTurnKey.value = null
+      wsSessionBound.value = false
       flushTurnPlaybackQueueToDisplay()
       markAllAgentPlaybackComplete()
     }
@@ -844,8 +915,107 @@ function handleEvent(e: ConversationWsEvent) {
     handleIncomingTurn(e.turn)
   }
   if (e.type === 'error') {
-    toast({ title: 'Error', description: e.message, variant: 'destructive' })
+    if (pendingSilentResumeSessionId === null) {
+      toast({ title: 'Error', description: e.message, variant: 'destructive' })
+    }
   }
+}
+
+function cancelWsWaits() {
+  wsWaitCancel?.()
+  wsWaitCancel = null
+  pendingSilentResumeSessionId = null
+  sessionResumePromise = null
+}
+
+function waitForSessionResumed(targetSessionId: number): Promise<void> {
+  return new Promise((resolve, reject) => {
+    let settled = false
+
+    const finish = (action: () => void) => {
+      if (settled) return
+      settled = true
+      window.clearTimeout(timeout)
+      offEvent()
+      offConn()
+      if (wsWaitCancel === cleanup) {
+        wsWaitCancel = null
+      }
+      action()
+    }
+
+    const cleanup = () => {
+      finish(() => {})
+    }
+
+    const timeout = window.setTimeout(() => {
+      pendingSilentResumeSessionId = null
+      finish(() => reject(new Error('Session resume timeout')))
+    }, SESSION_RESUME_TIMEOUT_MS)
+
+    const offEvent = ws.onEvent((event) => {
+      if (event.type === 'session_resumed' && event.session_id === targetSessionId) {
+        finish(() => resolve())
+      } else if (event.type === 'error') {
+        pendingSilentResumeSessionId = null
+        finish(() => reject(new Error(event.message)))
+      }
+    })
+
+    const offConn = ws.onConnectionChange((open) => {
+      if (!open) {
+        pendingSilentResumeSessionId = null
+        finish(() => reject(new Error('WebSocket connection lost')))
+      }
+    })
+
+    wsWaitCancel = cleanup
+    pendingSilentResumeSessionId = targetSessionId
+
+    try {
+      ws.send({ type: 'resume_session', session_id: targetSessionId, rebind: true })
+    } catch (err) {
+      pendingSilentResumeSessionId = null
+      finish(() => reject(err))
+    }
+  })
+}
+
+async function ensureSessionReady(): Promise<void> {
+  await ws.ready()
+  if (!sessionId.value || isEnded.value || wsSessionBound.value) return
+
+  if (!sessionResumePromise) {
+    wsReconnecting.value = true
+    sessionResumePromise = waitForSessionResumed(sessionId.value)
+      .then(() => {
+        wsSessionBound.value = true
+      })
+      .finally(() => {
+        wsReconnecting.value = false
+        sessionResumePromise = null
+      })
+  }
+  await sessionResumePromise
+}
+
+async function sendSessionMessage(payload: Record<string, unknown>): Promise<void> {
+  await ensureSessionReady()
+  ws.send(payload)
+}
+
+function sendOrToast(action: () => Promise<void>) {
+  void (async () => {
+    try {
+      await action()
+    } catch (err: any) {
+      toast({
+        title: 'Could not send message',
+        description: err?.message ?? 'Connection lost. Please try again.',
+        variant: 'destructive',
+      })
+    }
+  })()
 }
 
 function startSession() {
@@ -885,37 +1055,41 @@ function resumeSession(sessionIdToResume: number) {
 
 function volunteer() {
   if (!userTurnsAllowed.value) return
-  ws.send({ type: 'raise_hand' })
+  sendOrToast(() => sendSessionMessage({ type: 'raise_hand' }))
 }
 
 function pauseOrResume() {
-  ws.send({ type: isPaused.value ? 'resume' : 'pause' })
+  sendOrToast(() => sendSessionMessage({ type: isPaused.value ? 'resume' : 'pause' }))
 }
 
 function stopConversation() {
   if (!sessionId.value) return
   const ok = window.confirm('End the conversation?')
   if (!ok) return
-  ws.send({ type: 'end_session' })
+  sendOrToast(() => sendSessionMessage({ type: 'end_session' }))
 }
 
 function sendTextTurn() {
   const text = inputText.value.trim()
   if (!text) return
-  pushLocalUserTurn(text)
-  ws.send({ type: 'user_turn', utterance: text, source: 'text' })
-  inputText.value = ''
-  needUserTurn.value = false
+  sendOrToast(async () => {
+    await sendSessionMessage({ type: 'user_turn', utterance: text, source: 'text' })
+    pushLocalUserTurn(text)
+    inputText.value = ''
+    needUserTurn.value = false
+  })
 }
 
 function chooseFirstTurn(speakFirst: boolean) {
-  ws.send({ type: 'first_turn_choice', speak_first: speakFirst })
-  needFirstTurnChoice.value = false
-  if (speakFirst) {
-    needUserTurn.value = true
-  } else {
-    agentStatus.value = 'thinking'
-  }
+  sendOrToast(async () => {
+    await sendSessionMessage({ type: 'first_turn_choice', speak_first: speakFirst })
+    needFirstTurnChoice.value = false
+    if (speakFirst) {
+      needUserTurn.value = true
+    } else {
+      agentStatus.value = 'thinking'
+    }
+  })
 }
 
 async function startRecording() {
@@ -958,29 +1132,61 @@ function stopRecording() {
 }
 
 async function sendRecording() {
-  if (!recordedBlob.value) return
+  if (!recordedBlob.value && !pendingMicSend.value) return
   micState.value = 'transcribing'
-  try {
+
+  let text: string
+  let audioUrl: string | null = null
+
+  if (pendingMicSend.value) {
+    text = pendingMicSend.value.text
+    audioUrl = pendingMicSend.value.audioUrl
+  } else {
+    const blob = recordedBlob.value!
     const currentSessionId = sessionId.value ? String(sessionId.value) : null
-    const [text, upload] = await Promise.all([
-      ConversationService.speechToText(recordedBlob.value),
-      currentSessionId ? ConversationService.uploadUserAudio(currentSessionId, recordedBlob.value) : Promise.resolve(null),
-    ])
-    pushLocalUserTurn(text)
-    ws.send({
+    const uploadPromise = currentSessionId
+      ? ConversationService.uploadUserAudio(currentSessionId, blob).catch((err: unknown) => {
+          console.warn('User audio upload failed; sending turn without audio_url', err)
+          return null
+        })
+      : Promise.resolve(null)
+
+    try {
+      const [sttText, upload] = await Promise.all([
+        ConversationService.speechToText(blob),
+        uploadPromise,
+      ])
+      text = sttText
+      audioUrl = upload?.audio_url ?? null
+      pendingMicSend.value = { text, audioUrl }
+    } catch (err: any) {
+      micState.value = 'error'
+      toast({
+        title: 'Transcription failed',
+        description: err?.message ?? 'Failed to transcribe audio',
+        variant: 'destructive',
+      })
+      return
+    }
+  }
+
+  try {
+    await sendSessionMessage({
       type: 'user_turn',
       utterance: text,
       source: 'mic',
-      audio_url: upload?.audio_url ?? null,
+      audio_url: audioUrl,
     })
+    pushLocalUserTurn(text)
+    pendingMicSend.value = null
     needUserTurn.value = false
     clearRecordingPreview()
     micState.value = 'idle'
   } catch (err: any) {
-    micState.value = 'error'
+    micState.value = 'preview'
     toast({
-      title: 'Transcription failed',
-      description: err?.message ?? 'Failed to transcribe audio',
+      title: 'Could not send message',
+      description: err?.message ?? 'Connection lost. Tap Send again to retry.',
       variant: 'destructive',
     })
   }
@@ -1067,8 +1273,11 @@ onMounted(async () => {
   ws.connect()
   const off = ws.onEvent(handleEvent)
   const offConnection = ws.onConnectionChange((open) => {
-    if (!open) {
+    if (open) {
+      connected.value = true
+    } else {
       connected.value = false
+      wsSessionBound.value = false
     }
   })
   window.addEventListener('keydown', handleRecordShortcut)
@@ -1102,10 +1311,13 @@ onMounted(async () => {
 onUnmounted(() => {
   window.removeEventListener('keydown', handleRecordShortcut)
   window.removeEventListener('pointerdown', handleConversationInteraction)
+  clearEndedSummaryPollTimer()
+  cancelWsWaits()
   clearRecordingPreview()
   stopAllAudioPlayback()
   resetAvatars()
   connected.value = false
+  wsSessionBound.value = false
   ws.close()
 })
 </script>
@@ -1220,6 +1432,8 @@ onUnmounted(() => {
         <div class="text-sm text-muted-foreground">
           Status:
           <span v-if="isEnded">Ended</span>
+          <span v-else-if="wsReconnecting">Reconnecting…</span>
+          <span v-else-if="sessionInProgress && !connected">Connection lost — retry send or refresh</span>
           <span v-else-if="isPaused">Paused</span>
           <span v-else-if="!authStore.user?.profile_completed">Complete your profile first</span>
           <span v-else-if="agentStatus === 'searching_online' || agentStatus === 'thinking'">Waiting…</span>
@@ -1259,8 +1473,8 @@ onUnmounted(() => {
             </CardDescription>
           </CardHeader>
           <CardContent class="flex flex-col gap-2 sm:flex-row">
-            <Button @click="chooseFirstTurn(true)">I’ll speak first</Button>
-            <Button variant="outline" @click="chooseFirstTurn(false)">Let a partner start</Button>
+            <Button :disabled="wsReconnecting" @click="chooseFirstTurn(true)">I’ll speak first</Button>
+            <Button variant="outline" :disabled="wsReconnecting" @click="chooseFirstTurn(false)">Let a partner start</Button>
           </CardContent>
         </Card>
 
@@ -1395,7 +1609,7 @@ onUnmounted(() => {
                     <div class="text-sm font-medium">Preview recording</div>
                     <audio :src="recordedUrl" controls class="w-full" />
                     <div class="flex flex-col gap-2 sm:flex-row">
-                      <Button :disabled="!canStartMic" @click="sendRecording">Send</Button>
+                      <Button :disabled="!canStartMic || wsReconnecting" @click="sendRecording">Send</Button>
                       <Button variant="outline" @click="redoRecording">Redo</Button>
                     </div>
                   </div>
@@ -1417,6 +1631,7 @@ onUnmounted(() => {
             :session-id="sessionId"
             :settled-turn-count="effectiveSettledTurnCount"
             :playback-busy="agentPlaybackBusy"
+            :session-ended="isEnded"
             :visible="showArgumentSummary"
             @summary-updated="onArgumentSummaryUpdated"
           />
@@ -1524,7 +1739,7 @@ onUnmounted(() => {
                 <div class="text-sm font-medium">Preview recording</div>
                 <audio :src="recordedUrl" controls class="w-full" />
                 <div class="flex flex-col gap-2 sm:flex-row">
-                  <Button :disabled="!canStartMic" @click="sendRecording">Send</Button>
+                  <Button :disabled="!canStartMic || wsReconnecting" @click="sendRecording">Send</Button>
                   <Button variant="outline" @click="redoRecording">Redo</Button>
                 </div>
               </div>
@@ -1547,6 +1762,7 @@ onUnmounted(() => {
           :session-id="sessionId"
           :settled-turn-count="effectiveSettledTurnCount"
           :playback-busy="agentPlaybackBusy"
+          :session-ended="isEnded"
           :visible="showArgumentSummary"
           @summary-updated="onArgumentSummaryUpdated"
         />

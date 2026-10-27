@@ -30,7 +30,7 @@ from backend.conversation.services.tts import synthesize_speech_with_lipsync
 from backend.conversation.services.tts import tts_provider_timeouts
 from backend.conversation.services.turn_manager import decide_next_speaker
 from backend.conversation.services.turn_processor import append_turn
-from backend.conversation.services.argument_summary import schedule_argument_summary_for_session
+from backend.conversation.services.argument_summary import finalize_argument_summary_on_conclusion
 from backend.conversation.services.turn_processor import mark_terminate
 from backend.conversation.services.turn_processor import process_agent_turn
 from backend.conversation.services.turn_processor import process_user_turn
@@ -248,6 +248,7 @@ class ConversationConsumer(AsyncJsonWebsocketConsumer):
             if self.session_id is not None:
                 await self.send_json({"type": "error", "message": "Already in a session on this connection"})
                 return
+            rebind = bool(content.get("rebind"))
             try:
                 session_id = int(content.get("session_id"))
             except (TypeError, ValueError):
@@ -257,7 +258,7 @@ class ConversationConsumer(AsyncJsonWebsocketConsumer):
             if session is None:
                 await self.send_json({"type": "error", "message": "Session not found"})
                 return
-            if not can_continue_session(session):
+            if not await self._can_continue_session(session):
                 await self.send_json({"type": "error", "message": "This discussion cannot be continued"})
                 return
             profile_gate = await self._get_profile_gate_state()
@@ -274,11 +275,11 @@ class ConversationConsumer(AsyncJsonWebsocketConsumer):
                     },
                 )
                 return
-            if session.paused:
+            if session.paused and not rebind:
                 await self._set_paused(session_id, paused=False)
                 session.paused = False
             self.session_id = session.id
-            self.first_turn_choice = False if session.turn_count > 0 else None
+            await self._restore_first_turn_choice(session)
             self.user_volunteered = False
             turns_payload = await self._session_turns_payload(session.id)
             need_user_turn = bool(session.pending_forced_user_turn)
@@ -289,9 +290,10 @@ class ConversationConsumer(AsyncJsonWebsocketConsumer):
                     "topic": session.topic,
                     "max_turns": session.max_turns,
                     "turn_count": session.turn_count,
-                    "paused": False,
+                    "paused": session.paused,
                     "turns": turns_payload,
                     "need_user_turn": need_user_turn,
+                    "rebind": rebind,
                 },
             )
             await self.send_json(
@@ -299,8 +301,11 @@ class ConversationConsumer(AsyncJsonWebsocketConsumer):
             )
             if need_user_turn:
                 await self.send_json({"type": "need_user_turn", "reason": "resume_pending_user_turn"})
-            else:
-                self._ensure_advance_loop_running()
+            elif not session.paused:
+                if self.first_turn_choice is None:
+                    await self.send_json({"type": "need_first_turn_choice"})
+                else:
+                    self._ensure_advance_loop_running()
             return
 
         if msg_type == "first_turn_choice":
@@ -310,6 +315,7 @@ class ConversationConsumer(AsyncJsonWebsocketConsumer):
             speak_first = bool(content.get("speak_first"))
             self.first_turn_choice = speak_first
             if speak_first:
+                await self._set_pending_forced_user_turn(self.session_id, pending=True)
                 await self.send_json({"type": "need_user_turn", "reason": "first_turn_user"})
                 return
             self._ensure_advance_loop_running()
@@ -321,7 +327,7 @@ class ConversationConsumer(AsyncJsonWebsocketConsumer):
                 await self.send_json({"type": "error", "message": "No active session"})
                 return
             session = await self._get_session(self.session_id)
-            if session is not None and not user_turns_allowed(session):
+            if session is not None and not await self._user_turns_allowed(session):
                 await self.send_json({"type": "user_turn_blocked", "reason": "past_max_turns"})
                 return
             await self._set_user_override_requested(self.session_id, requested=True)
@@ -501,7 +507,7 @@ class ConversationConsumer(AsyncJsonWebsocketConsumer):
                     )
                     await self.send_json({"type": "agent_status", "status": "finished"})
                     session_after_fail = await self._get_session(self.session_id)
-                    if session_after_fail is not None and should_terminate(session_after_fail):
+                    if session_after_fail is not None and await self._should_terminate(session_after_fail):
                         await self._finalize_session(self.session_id)
                         await self.send_json(
                             {"type": "terminated", "reason": "agent_turn_failed_at_max"},
@@ -509,7 +515,7 @@ class ConversationConsumer(AsyncJsonWebsocketConsumer):
                     elif (
                         session_after_fail is not None
                         and not session_after_fail.terminate
-                        and user_turns_allowed(session_after_fail)
+                        and await self._user_turns_allowed(session_after_fail)
                     ):
                         await self._set_pending_forced_user_turn(session_after_fail.id, pending=True)
                         await self.send_json(
@@ -710,12 +716,24 @@ class ConversationConsumer(AsyncJsonWebsocketConsumer):
         if session is None:
             return
         update_proficiency_from_session(session)
-        schedule_argument_summary_for_session(session)
+        finalize_argument_summary_on_conclusion(session)
 
     @database_sync_to_async
     def _get_session(self, session_id: int) -> ConversationSession | None:
         user = self.scope["user"]
         return ConversationSession.objects.filter(id=session_id, user=user).first()
+
+    @database_sync_to_async
+    def _can_continue_session(self, session: ConversationSession) -> bool:
+        return can_continue_session(session)
+
+    @database_sync_to_async
+    def _should_terminate(self, session: ConversationSession) -> bool:
+        return should_terminate(session)
+
+    @database_sync_to_async
+    def _user_turns_allowed(self, session: ConversationSession) -> bool:
+        return user_turns_allowed(session)
 
     @database_sync_to_async
     def _session_turns_payload(self, session_id: int) -> list[dict]:
@@ -785,7 +803,7 @@ class ConversationConsumer(AsyncJsonWebsocketConsumer):
             return
         mark_terminate(session)
         update_proficiency_from_session(session)
-        schedule_argument_summary_for_session(session)
+        finalize_argument_summary_on_conclusion(session)
 
     @database_sync_to_async
     def _set_paused(self, session_id: int, *, paused: bool) -> None:
@@ -1079,6 +1097,22 @@ class ConversationConsumer(AsyncJsonWebsocketConsumer):
             turn_index=turn_index,
             subturn_index=subturn_index,
         )
+
+    @database_sync_to_async
+    def _session_has_turn_records(self, session_id: int) -> bool:
+        return TurnRecord.objects.filter(session_id=session_id).exists()
+
+    async def _restore_first_turn_choice(self, session: ConversationSession) -> None:
+        if session.turn_count > 0:
+            self.first_turn_choice = False
+            return
+        if session.pending_forced_user_turn:
+            self.first_turn_choice = True
+            return
+        if await self._session_has_turn_records(session.id):
+            self.first_turn_choice = False
+            return
+        self.first_turn_choice = None
 
     @database_sync_to_async
     def _set_pending_forced_user_turn(self, session_id: int, *, pending: bool) -> None:
