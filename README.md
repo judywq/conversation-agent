@@ -47,10 +47,10 @@ make init-rag-local
 
 ### Initializing Speech Act Knowledge Data
 
-Raw corpus files are kept local and are not committed to Git. To seed the Speech Act exemplar knowledge data, place the annotation export at:
+To seed the Speech Act exemplar knowledge data, the annotation export is committed at:
 
 ```text
-Docs & Files/Sample SA annotation/SA_annotations.json
+backend/conversation/data/SA_annotations.json
 ```
 
 Then run:

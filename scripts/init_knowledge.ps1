@@ -8,7 +8,7 @@ $RootDir = Resolve-Path (Join-Path $ScriptDir '..') | Select-Object -ExpandPrope
 $ComposeFile = if ($env:COMPOSE_FILE) { $env:COMPOSE_FILE } else { 'docker-compose.local.yml' }
 $DjangoService = if ($env:DJANGO_SERVICE) { $env:DJANGO_SERVICE } else { 'django' }
 
-$DefaultAnnotationsPath = 'Docs & Files/Sample SA annotation/SA_annotations.json'
+$DefaultAnnotationsPath = 'backend/conversation/data/SA_annotations.json'
 $ArgAnnotationsPath = if ($args.Count -ge 1) { $args[0] } else { $null }
 $AnnotationsPath = if ($ArgAnnotationsPath) { $ArgAnnotationsPath } elseif ($env:SA_ANNOTATIONS_PATH) { $env:SA_ANNOTATIONS_PATH } else { $DefaultAnnotationsPath }
 
@@ -27,7 +27,7 @@ Environment:
 
 Examples:
   scripts/init_knowledge.ps1
-  scripts/init_knowledge.ps1 "Docs & Files/Sample SA annotation/SA_annotations.json"
+  scripts/init_knowledge.ps1 "backend/conversation/data/SA_annotations.json"
   $env:DRY_RUN=1; scripts/init_knowledge.ps1
 "@ | Write-Host
 }

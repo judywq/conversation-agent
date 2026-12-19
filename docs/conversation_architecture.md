@@ -279,7 +279,7 @@ where \(r_k(d), r_v(d)\) are 1-based ranks (or \(\infty\) if missing), defaults:
 
 **Embedding model:** `EMBEDDING_MODEL=text-embedding-3-small`, **1536** dimensions, provider `openai` (or `fake` in tests).
 
-Exemplars are seeded via `import_speech_act_exemplars` from `SA_annotations.json` (not in git); embeddings via `refresh_exemplar_embeddings`.
+Exemplars are seeded via `import_speech_act_exemplars` from `backend/conversation/data/SA_annotations.json` (committed to git); embeddings via `refresh_exemplar_embeddings`.
 
 ---
 

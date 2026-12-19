@@ -4,7 +4,7 @@ set -euo pipefail
 ROOT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
 COMPOSE_FILE="${COMPOSE_FILE:-docker-compose.local.yml}"
 DJANGO_SERVICE="${DJANGO_SERVICE:-django}"
-DEFAULT_ANNOTATIONS_PATH="Docs & Files/Sample SA annotation/SA_annotations.json"
+DEFAULT_ANNOTATIONS_PATH="backend/conversation/data/SA_annotations.json"
 ANNOTATIONS_PATH="${1:-${SA_ANNOTATIONS_PATH:-$DEFAULT_ANNOTATIONS_PATH}}"
 
 usage() {
@@ -22,7 +22,7 @@ Environment:
 
 Examples:
   scripts/init_knowledge.sh
-  scripts/init_knowledge.sh "Docs & Files/Sample SA annotation/SA_annotations.json"
+  scripts/init_knowledge.sh "backend/conversation/data/SA_annotations.json"
   DRY_RUN=1 scripts/init_knowledge.sh
 EOF
 }
